@@ -1,174 +1,112 @@
 'use strict';
 
-// 数据备份服务：JSON 导入导出 + SQLite 定时快照
-const fs = require('fs');
-const path = require('path');
+const fs = require('node:fs');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
+const Database = require('better-sqlite3');
 const db = require('../db');
 const config = require('../config');
+const { todayShanghai } = require('./dates');
+const { BACKUP_FORMAT, BACKUP_VERSION, TABLES, readData, planImport, applyImport } = require('./restore');
 
-const TABLES = ['people', 'items', 'subscriptions'];
-const BACKUP_FORMAT = 'rizi-backup';
-const BACKUP_VERSION = 1;
-
-// 备份目录（相对路径基于 server/ 目录，和 DB_PATH 一致）
-const backupDir = path.isAbsolute(config.BACKUP_DIR)
-  ? config.BACKUP_DIR
-  : path.resolve(__dirname, '..', '..', config.BACKUP_DIR);
+const backupDir = path.resolve(__dirname, '../..', config.BACKUP_DIR);
 fs.mkdirSync(backupDir, { recursive: true });
 
-// ---------- JSON 导出/导入 ----------
-
 function exportData() {
-  const data = {};
-  for (const t of TABLES) data[t] = db.prepare(`SELECT * FROM ${t} ORDER BY id`).all();
+  const data = db.transaction(() => readData(db))();
   return {
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
     appName: config.APP_NAME,
     exportedAt: new Date().toISOString(),
-    counts: Object.fromEntries(TABLES.map((t) => [t, data[t].length])),
+    counts: Object.fromEntries(TABLES.map(t => [t, data[t].length])),
     data,
   };
 }
 
-// mode: 'merge'（默认，按 id 存在则跳过，不存在则插入）| 'replace'（清空后导入）
-function importData(payload, mode = 'merge') {
-  if (!payload || payload.format !== BACKUP_FORMAT) {
-    throw new Error('不是「时间管理局」的备份文件（format 不匹配）');
-  }
-  if (!payload.data || typeof payload.data !== 'object') {
-    throw new Error('备份文件缺少 data 字段');
-  }
-  for (const t of TABLES) {
-    if (payload.data[t] != null && !Array.isArray(payload.data[t])) {
-      throw new Error(`备份文件里的 ${t} 不是数组`);
-    }
-  }
-
-  const result = { mode, inserted: {}, skipped: {}, total: 0 };
-  const cols = {
-    people: ['id', 'name', 'avatar', 'calendar', 'birth_year', 'birth_month', 'birth_day',
-      'is_leap_month', 'remind_days', 'note', 'created_at', 'updated_at'],
-    items: ['id', 'name', 'category', 'location', 'purchase_date', 'price', 'brand', 'model',
-      'serial', 'warranty_months', 'receipt_path', 'note', 'created_at', 'updated_at'],
-    subscriptions: ['id', 'name', 'account', 'purchase_date', 'duration', 'expiry_date', 'cycle', 'cost', 'payment_method',
-      'remind_days', 'note', 'created_at', 'updated_at'],
-  };
-
-  db.transaction(() => {
-    if (mode === 'replace') {
-      for (const t of TABLES) db.exec(`DELETE FROM ${t}`);
-    }
-    for (const t of TABLES) {
-      const rows = payload.data[t] || [];
-      result.inserted[t] = 0;
-      result.skipped[t] = 0;
-      const allowed = cols[t];
-      const insert = db.prepare(
-        `INSERT INTO ${t} (${allowed.join(', ')}) VALUES (${allowed.map(() => '?').join(', ')})`
-      );
-      for (const row of rows) {
-        if (!row || typeof row !== 'object') { result.skipped[t] += 1; continue; }
-        if (mode === 'merge' && row.id != null && db.prepare(`SELECT 1 FROM ${t} WHERE id = ?`).get(row.id)) {
-          result.skipped[t] += 1;
-          continue;
-        }
-        const values = allowed.map((c) => (row[c] === undefined ? null : row[c]));
-        // 必填字段缺失则跳过，避免脏数据入库
-        if (t === 'people' && (!row.name || !row.birth_month || !row.birth_day)) {
-          result.skipped[t] += 1; continue;
-        }
-        if (t === 'items' && (!row.name || !row.purchase_date)) {
-          result.skipped[t] += 1; continue;
-        }
-        if (t === 'subscriptions' && (!row.name || !row.expiry_date)) {
-          result.skipped[t] += 1; continue;
-        }
-        try {
-          if (row.id != null) insert.run(...values);
-          else {
-            const noId = allowed.filter((c) => c !== 'id');
-            const vals = noId.map((c) => (row[c] === undefined ? null : row[c]));
-            db.prepare(`INSERT INTO ${t} (${noId.join(', ')}) VALUES (${noId.map(() => '?').join(', ')})`).run(...vals);
-          }
-          result.inserted[t] += 1;
-        } catch (_) {
-          result.skipped[t] += 1;
-        }
-      }
-      result.total += result.inserted[t];
-    }
-  })();
-
-  return result;
+function previewImport(payload, mode) {
+  return planImport(db, payload, mode).summary;
 }
 
-// ---------- SQLite 快照备份 ----------
-
-function shanghaiDate() {
-  // 用与日期算法一致的"今天"口径
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).format(new Date());
-  return parts; // YYYY-MM-DD
+function importData(payload, mode, revision) {
+  const plan = planImport(db, payload, mode);
+  if (plan.summary.revision !== revision) throw new Error('数据或备份已变化，请重新预览并确认');
+  if (mode === 'merge' && !plan.summary.total) return plan.summary;
+  // VACUUM 不能在事务中执行。先核验恢复点与预览一致，再在写锁中复核。
+  const snapshot = backupNow('restore', plan.before);
+  applyImport(db, plan);
+  return { ...plan.summary, snapshot: snapshot.file };
 }
 
-function backupNow() {
-  const date = shanghaiDate();
-  const file = path.join(backupDir, `rizi-${date}.db`);
-  // better-sqlite3 的 backup 是异步的，这里用 VACUUM INTO 生成一致性快照（同步、锁安全）
-  db.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
-  prune();
-  return { file: path.basename(file), size: fs.statSync(file).size, date };
+const dailyName = /^rizi-\d{4}-\d{2}-\d{2}\.db$/;
+const savedName = /^rizi-\d{4}-\d{2}-\d{2}-(manual|restore)-[\da-f-]{36}\.db$/;
+
+function info(file) {
+  const st = fs.statSync(path.join(backupDir, file));
+  return { file, date: file.slice(5, 15), size: st.size, mtime: st.mtime.toISOString() };
+}
+
+function backupNow(kind = 'manual', expected) {
+  if (!['daily', 'manual', 'restore'].includes(kind)) throw new Error('快照类型无效');
+  const base = `rizi-${todayShanghai()}`;
+  const file = kind === 'daily' ? `${base}.db` : `${base}-${kind}-${randomUUID()}.db`;
+  const target = path.join(backupDir, file);
+  if (kind === 'daily' && fs.existsSync(target)) return info(file);
+  const temp = path.join(backupDir, `.${randomUUID()}.partial`);
+  try {
+    db.prepare('VACUUM INTO ?').run(temp);
+    const snapshot = new Database(temp, { readonly: true, fileMustExist: true });
+    try {
+      if (snapshot.pragma('integrity_check', { simple: true }) !== 'ok'
+          || snapshot.pragma('foreign_key_check').length) throw new Error('快照完整性检查失败');
+      if (expected && !isDeepStrictEqual(readData(snapshot), expected)) throw new Error('快照内容已变化');
+    } finally { snapshot.close(); }
+    // 同目录原子发布，禁止覆盖并发生成的同名文件。
+    fs.linkSync(temp, target);
+  } catch {
+    throw new Error('无法创建并验证快照，请检查存储空间和目录权限后重试');
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+  if (kind === 'daily') prune();
+  return info(file);
 }
 
 function listBackups() {
   if (!fs.existsSync(backupDir)) return [];
   return fs.readdirSync(backupDir)
-    .filter((f) => /^rizi-\d{4}-\d{2}-\d{2}\.db$/.test(f))
-    .sort()
-    .reverse()
-    .map((f) => {
-      const st = fs.statSync(path.join(backupDir, f));
-      return { file: f, size: st.size, mtime: st.mtime.toISOString() };
-    });
+    .filter(f => dailyName.test(f) || savedName.test(f))
+    .map(info).sort((a, b) => b.mtime.localeCompare(a.mtime));
 }
 
 function prune() {
-  const files = fs.readdirSync(backupDir)
-    .filter((f) => /^rizi-\d{4}-\d{2}-\d{2}\.db$/.test(f))
-    .sort()
-    .reverse();
+  if (!Number.isSafeInteger(config.BACKUP_KEEP) || config.BACKUP_KEEP < 1) return;
+  const files = fs.readdirSync(backupDir).filter(f => dailyName.test(f)).sort().reverse();
   for (const f of files.slice(config.BACKUP_KEEP)) {
     try { fs.unlinkSync(path.join(backupDir, f)); } catch (_) {}
   }
 }
 
-// 启动时若当天还没备份则补一份；之后每小时检查一次（只在该备份的小时之后执行）
 let scheduler = null;
 function startScheduler() {
+  if (scheduler) return;
   const check = () => {
     try {
-      const date = shanghaiDate();
-      const exists = fs.existsSync(path.join(backupDir, `rizi-${date}.db`));
       const hour = Number(new Intl.DateTimeFormat('en-GB', {
         timeZone: 'Asia/Shanghai', hour: '2-digit', hour12: false,
       }).format(new Date()));
-      if (!exists && hour >= config.BACKUP_HOUR) {
-        backupNow();
-        console.log(`[backup] 已创建当日快照 rizi-${date}.db`);
-      }
+      if (hour >= config.BACKUP_HOUR) backupNow('daily');
     } catch (e) {
       console.error('[backup] 自动备份失败:', e.message);
     }
   };
   if (config.BACKUP_ON_START) check();
   scheduler = setInterval(check, 60 * 60 * 1000);
-  if (scheduler.unref) scheduler.unref(); // 不阻止进程退出
+  scheduler.unref();
 }
 
 module.exports = {
-  exportData, importData, backupNow, listBackups, startScheduler,
-  BACKUP_FORMAT, BACKUP_VERSION,
-  backupDir,
+  exportData, previewImport, importData, backupNow, listBackups, startScheduler,
+  BACKUP_FORMAT, BACKUP_VERSION, backupDir,
 };

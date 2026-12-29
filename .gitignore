@@ -8,4 +8,17 @@ server/data/
 *.log
 .DS_Store
 .env
+.env.*
+*.pem
+*.key
+*.sqlite*
+*.db-journal
+/.ui-test-*/
+/server/.release-*/
+/server/scripts/verify-*/
+/docs/HANDOFF.md
+/docs/PREFLIGHT.md
+/docs/REPLACE.md
+/docs/TODO.md
 generated-icons/
+/.rizi-candidate-*/

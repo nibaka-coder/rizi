@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Modal, Field } from './components';
+import { Modal, Field, CancelButton } from './components';
 
 const TODAY = new Date().toISOString().slice(0, 10);
 
@@ -8,7 +8,7 @@ function toForm(row, defaults) {
 }
 
 // 与后端一致的"加 N 个月 + 月末收敛"，仅用于表单里实时预览到期日
-function addMonths(dateStr, months) {
+export function addMonths(dateStr, months) {
   const [y, m, d] = String(dateStr).split('-').map(Number);
   const total = y * 12 + (m - 1) + Number(months);
   const ny = Math.floor(total / 12);
@@ -18,22 +18,13 @@ function addMonths(dateStr, months) {
 }
 const CYCLE_MONTHS = { month: 1, quarter: 3, year: 12 };
 
-// 编辑旧数据（只有到期日、没有购买日）时，反推出一个购买日，保证编辑后语义连续
+// 旧会员保留原始日期，不从月末到期日反推购买日。
 function subInitial(row) {
   const base = {
     name: '', account: '', purchase_date: TODAY, duration: 1, cycle: 'year',
     cost: '', payment_method: '', remind_days: 7, note: '',
   };
-  if (!row) return base;
-  const merged = { ...base, ...row };
-  if (!row.purchase_date && row.expiry_date) {
-    const unit = CYCLE_MONTHS[row.cycle] || CYCLE_MONTHS.year;
-    const duration = Number(row.duration) || 1;
-    merged.purchase_date = addMonths(row.expiry_date, -duration * unit);
-    merged.duration = duration;
-  }
-  merged.duration = Number(merged.duration) || 1;
-  return merged;
+  return row ? { ...base, ...row } : base;
 }
 
 // 亲人表单
@@ -50,16 +41,16 @@ export function PersonForm({ initial, config, onSave, onClose }) {
     try {
       await onSave({
         ...f,
-        birth_year: f.birth_year === '' ? null : Number(f.birth_year),
+        birth_year: f.birth_year === '' || f.birth_year == null ? null : Number(f.birth_year),
         birth_month: Number(f.birth_month),
         birth_day: Number(f.birth_day),
-        is_leap_month: Number(f.is_leap_month),
+        is_leap_month: f.calendar==='lunar' ? Number(f.is_leap_month) : 0,
         remind_days: Number(f.remind_days),
       });
     } finally { setSaving(false); }
   };
   return (
-    <Modal title={initial ? '编辑亲人' : '新增亲人'} onClose={onClose}>
+    <Modal title={initial ? '编辑生日' : '新增生日'} onClose={onClose} busy={saving}>
       <form onSubmit={submit} className="form">
         <div className="form-row">
           <Field label="称呼"><input value={f.name} onChange={set('name')} placeholder="如：妈妈" required /></Field>
@@ -72,20 +63,20 @@ export function PersonForm({ initial, config, onSave, onClose }) {
           </div>
         </Field>
         <div className="form-row">
-          <Field label="出生年份"><input type="number" value={f.birth_year || ''} onChange={set('birth_year')} placeholder="1985" /></Field>
+          <Field label={f.calendar === 'lunar' ? '农历出生年' : '出生年份'}><input type="number" min="1" max={config.today.slice(0,4)} value={f.birth_year || ''} onChange={set('birth_year')} placeholder="未知可留空" /></Field>
           <Field label="出生月"><input type="number" min="1" max="12" value={f.birth_month} onChange={set('birth_month')} placeholder="11" required /></Field>
-          <Field label="出生日"><input type="number" min="1" max="31" value={f.birth_day} onChange={set('birth_day')} placeholder="20" required /></Field>
+          <Field label="出生日"><input type="number" min="1" max={f.calendar==='lunar'?30:f.birth_month?new Date(Date.UTC(2000,+f.birth_month,0)).getUTCDate():31} value={f.birth_day} onChange={set('birth_day')} placeholder="20" required /></Field>
         </div>
         {f.calendar === 'lunar' && (
           <label className="check">
             <input type="checkbox" checked={!!Number(f.is_leap_month)} onChange={(e) => setF({ ...f, is_leap_month: e.target.checked ? 1 : 0 })} />
-            农历闰月出生
+            农历闰月出生（按同名平月提醒）
           </label>
         )}
         <Field label="提前提醒（天）"><input type="number" min="0" value={f.remind_days} onChange={set('remind_days')} /></Field>
         <Field label="备注"><textarea value={f.note} onChange={set('note')} placeholder="礼物想法、喜好…" rows="2" /></Field>
         <div className="form-actions">
-          <button type="button" className="btn ghost" onClick={onClose}>取消</button>
+          <CancelButton disabled={saving}/>
           <button type="submit" className="btn primary" disabled={saving}>{saving ? '保存中…' : '保存'}</button>
         </div>
       </form>
@@ -97,7 +88,7 @@ export function PersonForm({ initial, config, onSave, onClose }) {
 export function ItemForm({ initial, config, onSave, onClose }) {
   const [f, setF] = useState(() => toForm(initial, {
     name: '', category: config?.itemCategories?.[0] || '其他', location: '',
-    purchase_date: TODAY, price: '', brand: '', model: '', serial: '',
+    purchase_date: config.today, price: '', brand: '', model: '', serial: '',
     warranty_months: '', receipt_path: '', note: '',
   }));
   const [saving, setSaving] = useState(false);
@@ -106,15 +97,16 @@ export function ItemForm({ initial, config, onSave, onClose }) {
     e.preventDefault();
     setSaving(true);
     try {
+      const { history, ...values } = f;
       await onSave({
-        ...f,
-        price: f.price === '' ? null : Number(f.price),
-        warranty_months: f.warranty_months === '' ? null : Number(f.warranty_months),
+        ...values,
+        price: f.price === '' || f.price == null ? null : Number(f.price),
+        warranty_months: f.warranty_months === '' || f.warranty_months == null ? null : Number(f.warranty_months),
       });
     } finally { setSaving(false); }
   };
   return (
-    <Modal title={initial ? '编辑物品' : '新增物品'} onClose={onClose} wide>
+    <Modal title={initial ? '编辑物品' : '新增物品'} onClose={onClose} busy={saving} wide>
       <form onSubmit={submit} className="form">
         <div className="form-row">
           <Field label="名称"><input value={f.name} onChange={set('name')} placeholder="如：索尼电视 65寸" required /></Field>
@@ -138,7 +130,7 @@ export function ItemForm({ initial, config, onSave, onClose }) {
         <Field label="发票照片路径"><input value={f.receipt_path} onChange={set('receipt_path')} placeholder="/path/to/receipt.jpg" /></Field>
         <Field label="备注"><textarea value={f.note} onChange={set('note')} rows="2" /></Field>
         <div className="form-actions">
-          <button type="button" className="btn ghost" onClick={onClose}>取消</button>
+          <CancelButton disabled={saving}/>
           <button type="submit" className="btn primary" disabled={saving}>{saving ? '保存中…' : '保存'}</button>
         </div>
       </form>
@@ -148,54 +140,91 @@ export function ItemForm({ initial, config, onSave, onClose }) {
 
 // 会员表单：填"购买日期 + 时长 + 单位"，到期日自动算出，不用自己算
 export function SubForm({ initial, config, onSave, onClose }) {
-  const [f, setF] = useState(() => subInitial(initial));
+  const [f, setF] = useState(() => subInitial(initial || { purchase_date: config.today }));
   const [saving, setSaving] = useState(false);
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
-  const previewExpiry = (f.purchase_date && f.duration)
+  const [direct, setDirect] = useState(!!initial && (!initial.purchase_date || initial.duration == null));
+  const previewExpiry = direct ? f.expiry_date : (f.purchase_date && f.duration)
     ? addMonths(f.purchase_date, Number(f.duration) * (CYCLE_MONTHS[f.cycle] || CYCLE_MONTHS.year))
     : null;
   const submit = async (e) => {
     e.preventDefault();
     setSaving(true);
     try {
-      await onSave({
-        ...f,
+      const { history, ...values } = f;
+      const data = {
+        ...values,
         duration: Number(f.duration),
-        cost: f.cost === '' ? null : Number(f.cost),
+        cost: f.cost === '' || f.cost == null ? null : Number(f.cost),
         remind_days: Number(f.remind_days),
-      });
+      };
+      if (direct) {
+        delete data.purchase_date;
+        delete data.duration;
+        if (f.expiry_date === initial?.expiry_date) delete data.expiry_date;
+      }
+      await onSave(data);
     } finally { setSaving(false); }
   };
   return (
-    <Modal title={initial ? '编辑会员' : '新增会员'} onClose={onClose} wide>
+    <Modal title={initial ? '编辑订阅' : '新增订阅'} onClose={onClose} busy={saving} wide>
       <form onSubmit={submit} className="form">
+        {!initial && <div className="segmented">
+          <button type="button" className={direct ? '' : 'on'} onClick={() => setDirect(false)}>按购买时长</button>
+          <button type="button" className={direct ? 'on' : ''} onClick={() => setDirect(true)}>直接填到期日</button>
+        </div>}
         <div className="form-row">
           <Field label="名称"><input value={f.name} onChange={set('name')} placeholder="Netflix" required /></Field>
           <Field label="账号归属"><input value={f.account} onChange={set('account')} placeholder="谁的名下" /></Field>
-          <Field label="购买日期"><input type="date" value={f.purchase_date || ''} onChange={set('purchase_date')} required /></Field>
+          {direct
+            ? <Field label="到期日期"><input type="date" value={f.expiry_date || ''} onChange={set('expiry_date')} required /></Field>
+            : <Field label="购买日期"><input type="date" value={f.purchase_date || ''} onChange={set('purchase_date')} required /></Field>}
         </div>
         <div className="form-row">
-          <Field label="时长"><input type="number" min="1" value={f.duration} onChange={set('duration')} required /></Field>
-          <Field label="单位">
+          {!direct && <Field label="时长"><input type="number" min="1" value={f.duration} onChange={set('duration')} required /></Field>}
+          <Field label={direct ? '续费周期' : '单位'}>
             <select value={f.cycle} onChange={set('cycle')}>
-              <option value="month">个月</option>
-              <option value="quarter">个季度</option>
-              <option value="year">年</option>
+              <option value="month">{direct ? '每月' : '个月'}</option>
+              <option value="quarter">{direct ? '每季度' : '个季度'}</option>
+              <option value="year">{direct ? '每年' : '年'}</option>
             </select>
           </Field>
-          <Field label="费用"><input type="number" step="0.01" value={f.cost || ''} onChange={set('cost')} placeholder="68" /></Field>
-          <Field label="支付方式"><input value={f.payment_method} onChange={set('payment_method')} placeholder="自动续费/支付宝" /></Field>
         </div>
         <div className="expiry-preview">
-          到期日期（自动计算）：<strong>{previewExpiry || '请先填购买日期和时长'}</strong>
+          {direct ? '到期日期（直接记录）' : '到期日期（自动计算）'}：<strong>{previewExpiry || '请先填购买日期和时长'}</strong>
         </div>
+        <label><input type="checkbox" checked={!!f.auto_renew} onChange={e => setF({ ...f, auto_renew: Number(e.target.checked) })} /> 自动续费（仅标记）</label>
         <Field label="提前提醒（天）"><input type="number" min="0" value={f.remind_days} onChange={set('remind_days')} /></Field>
         <Field label="备注"><textarea value={f.note} onChange={set('note')} rows="2" /></Field>
         <div className="form-actions">
-          <button type="button" className="btn ghost" onClick={onClose}>取消</button>
+          <CancelButton disabled={saving}/>
           <button type="submit" className="btn primary" disabled={saving || !previewExpiry}>{saving ? '保存中…' : '保存'}</button>
         </div>
       </form>
     </Modal>
   );
+}
+
+export function DateForm({ initial, config, onSave, onClose }) {
+  const [saving, setSaving] = useState(false);
+  return <Modal title={initial ? '编辑重要日期' : '新增重要日期'} onClose={onClose} busy={saving}>
+    <form className="form" onSubmit={async e => {
+      e.preventDefault();
+      const data = Object.fromEntries(new FormData(e.currentTarget));
+      setSaving(true);
+      try { await onSave(data); } finally { setSaving(false); }
+    }}>
+      <Field label="名称"><input name="name" required defaultValue={initial?.name} placeholder="例如：结婚纪念日、护照到期" /></Field>
+      <Field label="日期"><input name="event_date" type="date" required defaultValue={initial?.event_date || config.today} /></Field>
+      <Field label="重复方式"><select name="repeat_rule" defaultValue={initial?.repeat_rule || 'once'}>
+        <option value="once">单次 · 正计时或倒计时</option>
+        <option value="yearly">每年 · 周年纪念</option>
+      </select></Field>
+      <Field label="备注"><textarea name="note" defaultValue={initial?.note} rows="2" /></Field>
+      <div className="form-actions">
+          <CancelButton disabled={saving}/>
+        <button className="btn primary" disabled={saving}>保存</button>
+      </div>
+    </form>
+  </Modal>;
 }

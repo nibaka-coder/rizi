@@ -1,6 +1,11 @@
 'use strict';
 
 const express = require('express');
+const { write } = require('../services/sync');
+
+function reject(status, message) {
+  throw Object.assign(new Error(message), { status });
+}
 
 /**
  * 通用 CRUD 路由工厂。
@@ -24,35 +29,34 @@ function makeCrud(db, table, fields, transform) {
     res.json(row);
   });
 
-  router.post('/', (req, res) => {
+  router.post('/', write(req => {
     const body = apply(pick(req.body, fields), req);
     const cols = Object.keys(body);
-    if (!cols.length) return res.status(400).json({ error: '请求体为空' });
+    if (!cols.length) reject(400, '请求体为空');
     const placeholders = cols.map(() => '?').join(',');
     const info = db.prepare(
       `INSERT INTO ${table} (${cols.join(',')}) VALUES (${placeholders})`
     ).run(...cols.map((c) => normalize(body[c])));
     const row = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(info.lastInsertRowid);
-    res.status(201).json(row);
-  });
+    return row;
+  }, 201));
 
-  router.put('/:id', (req, res) => {
+  router.put('/:id', write(req => {
     const body = apply(pick(req.body, fields), req);
     const cols = Object.keys(body);
-    if (!cols.length) return res.status(400).json({ error: '请求体为空' });
+    if (!cols.length) reject(400, '请求体为空');
     const sets = cols.map((c) => `${c} = ?`).join(', ');
     db.prepare(`UPDATE ${table} SET ${sets}, updated_at = datetime('now') WHERE id = ?`)
       .run(...cols.map((c) => normalize(body[c])), req.params.id);
     const row = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(req.params.id);
-    if (!row) return res.status(404).json({ error: '记录不存在' });
-    res.json(row);
-  });
+    if (!row) reject(404, '记录不存在');
+    return row;
+  }));
 
-  router.delete('/:id', (req, res) => {
+  router.delete('/:id', write(req => {
     const info = db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(req.params.id);
-    if (!info.changes) return res.status(404).json({ error: '记录不存在' });
-    res.status(204).end();
-  });
+    if (!info.changes) reject(404, '记录不存在');
+  }, 204));
 
   return router;
 }

@@ -129,19 +129,51 @@ function remainingLabel(days, prefix = '剩') {
 }
 
 /** 亲人：算出下次生日、倒计时天数、年龄 */
+// 出生年按所选历法记录。农历腊月可能落在下一公历年。
+function birthdayAge(p, date) {
+  if (!p.birth_year || !date) return null;
+  const year = p.calendar === 'lunar'
+    ? Solar.fromYmd(...date.split('-').map(Number)).getLunar().getYear()
+    : Number(date.slice(0, 4));
+  return year - p.birth_year;
+}
+
+function birthdaysInYear(p, year) {
+  const result = [];
+  const next = p.calendar === 'lunar' ? nextLunarBirthday : nextSolarBirthday;
+  let cursor = `${year}-01-01`;
+  // 同一公历年可能出现两次农历生日。
+  while (cursor.startsWith(`${year}-`)) {
+    const date = next(p.birth_month, p.birth_day, cursor);
+    if (!date || !date.startsWith(`${year}-`)) break;
+    const age = birthdayAge(p, date);
+    if (age == null || age >= 0) result.push({ id: p.id, date, age });
+    cursor = formatDate(new Date(Date.parse(date) + MS_PER_DAY));
+  }
+  return result;
+}
+
 function computePerson(p, today) {
   const nextDate = p.calendar === 'lunar'
     ? nextLunarBirthday(p.birth_month, p.birth_day, today)
     : nextSolarBirthday(p.birth_month, p.birth_day, today);
   const days = nextDate ? diffDays(nextDate, today) : null;
-  const age = (p.birth_year && nextDate)
-    ? Number(nextDate.slice(0, 4)) - Number(p.birth_year)
-    : null;
+  const age = birthdayAge(p, nextDate);
+  let currentAge = birthdayAge(p, today);
+  if (currentAge != null) {
+    const monthDay = today.slice(5);
+    if (p.calendar === 'lunar') {
+      const lunar = Solar.fromYmd(...today.split('-').map(Number)).getLunar();
+      if (lunar.getMonth() > 0 ? lunar.getMonth() * 100 + lunar.getDay() < p.birth_month * 100 + p.birth_day
+        : -lunar.getMonth() < p.birth_month) currentAge--;
+    } else if (monthDay < nextSolarBirthday(p.birth_month, p.birth_day, today.slice(0, 4) + '-01-01').slice(5)) currentAge--;
+  }
   return {
     ...p,
     nextDate,
     days,
     age,
+    currentAge,
     dateLabel: nextDate
       ? (p.calendar === 'lunar' ? lunarLabel(nextDate) : `${Number(nextDate.slice(5, 7))}月${Number(nextDate.slice(8, 10))}日`)
       : '',
@@ -158,7 +190,8 @@ function computeItem(it, today) {
     warrantyEnd,
     warrantyDays,
     warrantyText: warrantyEnd ? remainingLabel(warrantyDays) : '未记录保修',
-    usedText: usedDuration(it.purchase_date, today),
+    usedText: usedDuration(it.purchase_date, it.ended_on || today),
+    ownedDays: diffDays(it.ended_on || today, it.purchase_date),
   };
 }
 
@@ -219,6 +252,7 @@ module.exports = {
   remainingLabel,
   subscriptionExpiry,
   computePerson,
+  birthdaysInYear,
   computeItem,
   computeSubscription,
   buildOverview,

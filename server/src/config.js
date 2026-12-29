@@ -1,5 +1,7 @@
 'use strict';
 
+const gatewayAuth = require('./gateway').gateway(process.env);
+
 // 应用名集中在这里定义，前端通过 /api/config 读取，改名只需改这一处。
 const APP_NAME = process.env.APP_NAME || '时间管理局';
 
@@ -31,6 +33,7 @@ const SESSION_DAYS = Number(process.env.SESSION_DAYS || 30);
 const COOKIE_SECURE = process.env.COOKIE_SECURE !== 'false';
 
 module.exports = {
+  gatewayAuth,
   APP_NAME,
   UPCOMING_DAYS,
   ITEM_CATEGORIES,

@@ -1,33 +1,38 @@
 services:
   rizi:
-    build: .
+    build:
+      context: .
+      args:
+        RIZI_RELEASE_NAME: ${RIZI_RELEASE_NAME:-local}
     container_name: rizi
     restart: unless-stopped
     ports:
-      # 只监听本机，外部无法直接访问 IP:3000，必须走宝塔反代的域名+HTTPS（更安全）
-      # 若临时需要用 IP:3000 直连调试，可改成 "3000:3000" 并 docker compose up -d
       - "127.0.0.1:3000:3000"
     volumes:
-      # SQLite 数据持久化到宿主机 ./data 目录，容器重建不丢数据
-      - ./data:/app/server/data
+      - type: bind
+        source: ${RIZI_DATA_DIR:?请指定已核验的独立数据目录}
+        target: /app/server/data
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     environment:
-      TZ: Asia/Shanghai
-      # 应用名：想改名改这里，重启容器即可（前端标题、侧边栏同步）
-      APP_NAME: 时间管理局
-      # 近期提醒窗口天数
-      UPCOMING_DAYS: 30
-      # 自动备份：每天在 BACKUP_HOUR 之后检查并生成当日快照，保留最近 BACKUP_KEEP 份
-      BACKUP_DIR: /app/server/data/backups
+      RIZI_AUTH_MODE: local
+      SETUP_KEY: ${SETUP_KEY:?请配置首次设置密码所需的初始化密钥}
+      COOKIE_SECURE: "true"
+      RIZI_LIFEHUB_URL: ${RIZI_LIFEHUB_URL:-}
+      RIZI_RELEASE_SHA16: ${RIZI_RELEASE_SHA16:-}
+      RIZI_REMINDER_MODE: "off"
+      RIZI_ALLOW_SEND: "false"
       BACKUP_KEEP: 7
       BACKUP_HOUR: 3
-      BACKUP_ON_START: "true"
-      # ---------- 访问认证 ----------
-      # 首次打开应用时自己设置登录密码。
-      # SETUP_KEY：可选。设置后，首次设置密码必须同时输入这个密钥，防止别人抢先设置密码把你锁在外面。
-      # 建议设一个只有你知道的字符串；留空则任何人首次打开都能设置密码（适合只有你知道域名的场景）。
-      # 注意：设置后请牢记，首次设置密码时要用。之后登录用你自己设的密码，与此无关。
-      SETUP_KEY: ""
-      # 会话有效期（天），到期后需重新登录
-      SESSION_DAYS: "30"
-      # Cookie 安全标志，走 HTTPS 保持 true；本地 HTTP 调试才改成 "false"
-      COOKIE_SECURE: "true"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/auth/status',{signal:AbortSignal.timeout(4000)}).then(async r=>{const s=await r.json();if(!r.ok||s.mode!=='local'||(!s.hasPassword&&!s.needsSetupKey))process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 6s
+      start_period: 10s
+      retries: 3

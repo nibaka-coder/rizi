@@ -4,6 +4,26 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const d = require('../src/services/dates');
 
+test('同一公历年两次腊月初一，按农历出生年计算周岁', () => {
+  const p = { id: 1, calendar: 'lunar', birth_year: 1970, birth_month: 12, birth_day: 1 };
+  assert.deepEqual(d.birthdaysInYear(p, 2022), [
+    { id: 1, date: '2022-01-03', age: 51 },
+    { id: 1, date: '2022-12-23', age: 52 },
+  ]);
+  assert.equal(d.computePerson(p, '2022-01-02').currentAge, 50);
+  assert.equal(d.computePerson(p, '2022-01-03').currentAge, 51);
+  assert.equal(d.computePerson(p, '2022-01-04').age, 52);
+});
+
+test('闰日生日按平年月底满周岁，未知年份不推断年龄', () => {
+  const p = { id: 1, calendar: 'solar', birth_year: 2000, birth_month: 2, birth_day: 29 };
+  assert.equal(d.computePerson(p, '2026-02-27').currentAge, 25);
+  assert.equal(d.computePerson(p, '2026-02-28').currentAge, 26);
+  p.birth_year = null;
+  assert.equal(d.computePerson(p, '2026-02-28').currentAge, null);
+  assert.deepEqual(d.birthdaysInYear(p, 2028), [{ id: 1, date: '2028-02-29', age: null }]);
+});
+
 test('todayShanghai 输出 YYYY-MM-DD', () => {
   assert.match(d.todayShanghai(), /^\d{4}-\d{2}-\d{2}$/);
 });
